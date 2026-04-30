@@ -1,102 +1,143 @@
-real H=0.01;
-real L=1;
-real nu=1.0;
-int nmesh=100;
-int nmesh1=40;
-real Ca=0.01;
-real dt=0.0001;
+real H = 0.05;
+real L = 1;
+real nu = 1.0;
+int nmesh  = 100;
+int nmesh1 = 20;
+real Ca = 0.1;
+real dt = 0.0005;
+
+real omega = 0.5;     // under-relaxation factor
+int nIter  = 5;       // max fixed-point iterations per time step
+real iterTol = 1e-6;  // convergence tolerance
 
 load "iovtk"
 
-// Fronteras
+// Boundaries
 border bottom(t=0,L) {x=t;   y=0;   label=1;}
 border right (t=0,H) {x=L;   y=t;   label=2;}
 border top   (t=0,L) {x=L-t; y=H;   label=3;}
 border left  (t=0,H) {x=0;   y=H-t; label=4;}
 
-// Malla inicial
-mesh Th = buildmesh(
-    bottom(nmesh)
-  + right(nmesh1)
-  + top(nmesh)
-  + left(nmesh1)
-);
+// Initial mesh
+mesh Th = buildmesh(bottom(nmesh) + right(nmesh1) + top(nmesh) + left(nmesh1));
 
-for(int step=0; step<1000; step++)
+for(int step = 0; step < 1500; step++)
 {
-    // Espacios sobre la malla actual
-    fespace W(Th,[P2,P2,P1]);
-    W [u,v,p];
-    W [ux,uy,q];
+    // FE spaces on the current mesh
+    fespace W(Th, [P2, P2, P1]);
+    fespace Vh(Th, P2);
 
-    // Problema de Stokes
-    problem Stokes([u,v,p],[ux,uy,q])
-      =
-        int2d(Th)(
-            nu*( 2.0*dx(u)*dx(ux)
-               + 2.0*dy(v)*dy(uy)
-               + (dx(v)+dy(u))*(dx(uy)+dy(ux)) )
-          - p*(dx(ux)+dy(uy))
-          - q*(dx(u)+dy(v))
-        )
-      + int2d(Th)(
-            q*1.0
-        )
-      + int1d(Th,3)(
-            (1./Ca) * (
-                (-N.y) * ( dx(ux)*(-N.y) + dy(ux)*( N.x) )
-              + ( N.x) * ( dx(uy)*(-N.y) + dy(uy)*( N.x) )
-            )
-        )
-      + on(1,u=0,v=0)
-      + on(2,u=0,v=0)
-      + on(4,u=0,v=0)
-      ;
+    W [u, v, p];
+    W [ux, uy, q];
+    Vh wx, wy;
+    Vh zx, zy;
 
-    Stokes;
+    // Save the mesh at the start of the step (reference for the iteration)
+    mesh Th0 = Th;
+    fespace Vh0(Th0, P2);
+    Vh0 wxAcc = 0, wyAcc = 0;
+    Vh0 wxAccPrev = 0, wyAccPrev = 0;
 
-    // Problema ALE para la velocidad de la malla
-    fespace Vh(Th,P2);
-    Vh wx, wy, zx, zy;
-
-    problem MeshMotion([wx,wy],[zx,zy])
-      =
-        int2d(Th)(
-            dx(wx)*dx(zx) + dy(wx)*dy(zx)
-          + dx(wy)*dx(zy) + dy(wy)*dy(zy)
-        )
-      + on(1,2,4, wx=0, wy=0)   // paredes rígidas fijas
-      + on(3,     wx=0, wy=v)   // condición cinemática en la superficie libre
-      ;
-
-    MeshMotion;
-
-    if(step % 100 == 0)
-{
-    string filename = "datos_" + step + ".vtu";
-    savevtk(filename, Th, u, v, p, dataname="U V P");
-}
-
- if(step % 100 == 0)
+    // Implicit fixed-point iteration with under-relaxation
+    for(int iter = 0; iter < nIter; iter++)
     {
-        string filename = "surface_" + step + ".txt";
-        ofstream f(filename);
+        // Stokes on current Th
+        problem Stokes([u, v, p], [ux, uy, q])
+            = int2d(Th)(
+                  nu * ( 2.0*dx(u)*dx(ux)
+                       + 2.0*dy(v)*dy(uy)
+                       + (dx(v)+dy(u))*(dx(uy)+dy(ux)) )
+                - p*(dx(ux)+dy(uy))
+                - q*(dx(u)+dy(v))
+              )
+            + int2d(Th)( q*1.0 )
+            + int1d(Th, 3)(
+                  (1./Ca) * (
+                      (-N.y) * ( dx(ux)*(-N.y) + dy(ux)*( N.x) )
+                    + ( N.x) * ( dx(uy)*(-N.y) + dy(uy)*( N.x) )
+                  )
+              )
+            + on(1, u=0, v=0)
+            + on(2, u=0, v=0)
+            + on(4, u=0, v=0);
 
-        for(int i = 0; i < Th.nv; i++)
-            if(Th(i).label == 3)
-                f << Th(i).x << " " << Th(i).y << endl;
+        Stokes;
+
+        // Mesh motion (harmonic extension) on current Th
+        problem MeshMotion([wx, wy], [zx, zy])
+            = int2d(Th)(
+                  dx(wx)*dx(zx) + dy(wx)*dy(zx)
+                + dx(wy)*dx(zy) + dy(wy)*dy(zy)
+              )
+            + on(1, 2, 4, wx=0, wy=0)
+            + on(3,       wx=0, wy=v);
+
+        MeshMotion;
+
+        // Under-relaxed update of the accumulated mesh velocity (on Th0)
+        wxAcc = (1.0 - omega) * wxAcc + omega * wx;
+        wyAcc = (1.0 - omega) * wyAcc + omega * wy;
+
+        // Safeguard: shrink the move if any triangle would invert
+        real alpha = 1.0;
+        real minJ  = checkmovemesh(Th0, [x + alpha*dt*wxAcc,
+                                          y + alpha*dt*wyAcc]);
+        while(minJ < 1e-10 && alpha > 1e-4)
+        {
+            alpha *= 0.5;
+            minJ = checkmovemesh(Th0, [x + alpha*dt*wxAcc,
+                                        y + alpha*dt*wyAcc]);
+        }
+        if(alpha < 1.0)
+            cout << "  step " << step << "  iter " << iter
+                 << "  reduced step by alpha = " << alpha << endl;
+
+        // Move mesh from the reference Th0
+        Th = movemesh(Th0, [x + alpha*dt*wxAcc, y + alpha*dt*wyAcc]);
+
+        // Convergence check
+        real diff = sqrt( int2d(Th0)( (wxAcc - wxAccPrev)^2
+                                    + (wyAcc - wyAccPrev)^2 ) );
+        if(iter > 0 && diff < iterTol)
+        {
+            cout << "  step " << step << "  converged at iter "
+                 << iter << "  diff = " << diff << endl;
+            break;
+        }
+        wxAccPrev = wxAcc;
+        wyAccPrev = wyAcc;
     }
 
-    // Opcional: comprobar si la malla se va a invertir
-    // real minT = checkmovemesh(Th,[x+dt*wx, y+dt*wy]);
-    // if(minT < 1.0e-10) { cout << "Malla degenerada en step = " << step << endl; break; }
+    // ---- Diagnostics ----
+    real ymaxBottom = -1e30;
+    for(int k = 0; k < Th.nbe; k++)
+        if(Th.be(k).label == 1)
+        {
+            ymaxBottom = max(ymaxBottom, Th.be(k)[0].y);
+            ymaxBottom = max(ymaxBottom, Th.be(k)[1].y);
+        }
 
-    plot([u,v], wait=0);
+    real area = int2d(Th)(1.0);
 
-    // Mover la malla con ALE
-    Th = movemesh(Th,[x + dt*wx, y + dt*wy]);
+    cout << "step=" << step
+         << "  area=" << area
+         << "  max y on bottom=" << ymaxBottom
+         << "  max|wy|=" << wy[].linfty << endl;
+
+    // ---- Output ----
+    if(step % 100 == 0)
+    {
+        savevtk("datos_" + step + ".vtu", Th, u, v, p, dataname="U V P");
+
+        ofstream fs("surface_" + step + ".txt");
+        fs.precision(10);
+        for(int k = 0; k < Th.nbe; k++)
+            if(Th.be(k).label == 3)
+            {
+                fs << Th.be(k)[0].x << " " << Th.be(k)[0].y << endl;
+                fs << Th.be(k)[1].x << " " << Th.be(k)[1].y << endl;
+            }
+    }
 }
 
-// Ojo: aquí u,v,p ya no están definidos sobre la malla final.
-// Si quieres guardar la última solución en la malla final, conviene resolver
-// una vez más Stokes fuera del bucle y luego hacer savevtk.
+
