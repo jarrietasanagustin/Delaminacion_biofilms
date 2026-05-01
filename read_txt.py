@@ -5,7 +5,7 @@ import matplotlib.tri as mtri
 
 
 
-data = np.loadtxt("surface_400.txt")
+data = np.loadtxt("surface_100.txt")
 
 # Sort by x and remove duplicates
 order = np.argsort(data[:, 0])
